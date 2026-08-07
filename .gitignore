@@ -1,0 +1,23 @@
+# Secrets / personal data
+.env
+.env.local
+
+# Runtime artifacts
+applications.csv
+applications-old.csv
+apply-state-*.json
+auto-apply-*.log
+*.log
+
+# Browser profiles (saved sessions)
+.wellfound-chrome-profile/
+.indeed-chrome-profile/
+.naukri-chrome-profile/
+.naukri-apply-profile/
+
+# Dependencies / OS
+node_modules/
+.DS_Store
+*.swp
+.idea/
+.vscode/
