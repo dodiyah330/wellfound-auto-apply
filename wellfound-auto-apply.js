@@ -47,6 +47,8 @@
       'teacher', 'trainer', 'tutor', 'instructor', 'coach',
       '.net', 'c#', 'php', 'ruby', 'golang', 'ios', 'android native', 'flutter',
     ],
+    // Only apply to remote jobs (skip onsite / hybrid-only)
+    REMOTE_ONLY: true,
   };
 
   // ======================= CV DATA (from .env via the runner) =======================
@@ -94,26 +96,180 @@
     `I'm ${CV.name}, ${CV.currentRole}. Happy to elaborate in an interview — key highlights: ` +
     CV.highlights.slice(0, 2).join('; ') + '.';
 
-  // ============== COVER LETTER (per-job: company + title filled in) ==============
-  function coverLetter(company, title) {
-    return `${CV.name}
-${CV.phone} · ${CV.email}
-${CV.linkedin} · ${CV.github} · ${CV.portfolio}
+  // ============== COVER LETTER (company + title + JD aware) ==============
+  const PROJECTS = Array.isArray(__CFG.projects) ? __CFG.projects : [];
 
-Dear ${company ? company + ' team' : 'Hiring Manager'},
+  function scrapeJobDescription() {
+    const selectors = [
+      '[data-test="JobDescription"]',
+      '[class*="jobDescription" i]',
+      '[class*="JobDescription" i]',
+      'article',
+      '[class*="description" i]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      const text = (el?.innerText || '').trim();
+      if (text.length > 120) return text.slice(0, 2500);
+    }
+    // Fallback: grab a chunk of the job panel / page body around "About the job"
+    const body = (document.body?.innerText || '');
+    const m = body.match(/About the (?:job|role)([\s\S]{80,1800})/i);
+    return (m ? m[1] : body.slice(0, 1800)).trim();
+  }
 
-I'd like to apply for the ${title || 'Full Stack Developer'} position at ${company || 'your company'}.
+  function projectKey(p) {
+    return (p.url || p.title || '').toLowerCase();
+  }
 
-I'm currently ${CV.currentRole || 'a software developer'}, working daily with ${CV.skills.split(',').slice(0, 8).join(',').trim()}. A recent example of my work: ${CV.highlights[0] || 'shipping production features end to end'}.
+  function pickProjects(title, jd) {
+    const hay = `${title || ''} ${jd || ''}`.toLowerCase();
+    const scored = PROJECTS.map((p) => {
+      const hits = (p.tags || []).filter((t) => hay.includes(t.toLowerCase())).length;
+      // Prefer flagship resume projects when the JD is generic
+      const boost = /opentools|chatomni|coshot|pobo/i.test(p.title) ? 0.5 : 0;
+      return { p, score: hits + boost };
+    }).sort((a, b) => b.score - a.score);
 
-${CV.highlights[1] || ''}${CV.highlights[2] ? ' ' + CV.highlights[2] + '.' : ''}
+    const picked = [];
+    const seen = new Set();
+    for (const { p, score } of scored) {
+      const key = projectKey(p);
+      if (!key || seen.has(key)) continue;
+      if (score > 0 || picked.length < 3) {
+        picked.push(p);
+        seen.add(key);
+      }
+      if (picked.length >= 5) break;
+    }
+    // Prefer OpenTools + ChatOmni as anchors for most engineering roles
+    for (const must of PROJECTS.filter((p) => /opentools|chatomni/i.test(p.title))) {
+      if (picked.length >= 5) break;
+      const key = projectKey(must);
+      if (key && !seen.has(key)) { picked.push(must); seen.add(key); }
+    }
+    return picked.slice(0, 5);
+  }
 
-I'm interested in this role because the ${title || 'Full Stack Developer'} role matches the stack I work in every day, and I'd get to own features end to end${company ? ' at ' + company : ''}. Happy to walk through any of the above if it's useful.
+  function interestAngle(company, title, jd) {
+    const hay = `${title || ''} ${jd || ''}`.toLowerCase();
+    const co = company || 'your company';
+    if (/\b(ai|llm|genai|generative|rag|machine learning|ml)\b/.test(hay)) {
+      return `What particularly interests me about ${co} is the opportunity to build AI-powered products that solve real business problems. Your focus on intelligent, product-driven engineering strongly aligns with the AI platforms and automation workflows I ship in production.`;
+    }
+    if (/\b(wordpress|cms|elementor)\b/.test(hay)) {
+      return `What particularly interests me about ${co} is the chance to combine solid full-stack engineering with CMS-driven product work. I've shipped many WordPress and custom-integration platforms, and this role maps closely to that experience.`;
+    }
+    if (/\b(shopify|e-?commerce|storefront)\b/.test(hay)) {
+      return `What particularly interests me about ${co} is building high-quality commerce experiences end to end. I've delivered Shopify and full-stack storefronts where performance, UX, and integrations all matter.`;
+    }
+    if (/\b(backend|api|node|python|fastapi|spring|java)\b/.test(hay) && !/\bfrontend|react\b/.test(hay)) {
+      return `What particularly interests me about ${co} is the focus on scalable backend systems and APIs. I enjoy designing production services, integrating third-party platforms, and keeping systems reliable under real traffic.`;
+    }
+    if (/\b(frontend|react|next\.?js|ui)\b/.test(hay) && !/\bbackend|full.?stack\b/.test(hay)) {
+      return `What particularly interests me about ${co} is building polished, product-quality frontend experiences. I care about performance, clear UX, and shipping customer-facing interfaces that feel fast and intentional.`;
+    }
+    return `What particularly interests me about ${co} is the opportunity to own meaningful product work end to end. I enjoy building software that solves real business problems, and the ${title || 'role'} aligns closely with the full-stack and product engineering I do every day.`;
+  }
 
-Thank you for your time.
+  function stackBridge(title, jd) {
+    const hay = `${title || ''} ${jd || ''}`.toLowerCase();
+    const bits = [];
+    if (/\b(java|spring|spring boot)\b/.test(hay)) {
+      bits.push('While my primary backend expertise is in Node.js/Express.js/TypeScript, I am comfortable adapting to new stacks — including Spring Boot — using my background in REST/GraphQL API design, Docker, Terraform, and cloud deployments on AWS and Vercel.');
+    }
+    if (/\b(python|fastapi|django|flask)\b/.test(hay)) {
+      bits.push('Alongside Node.js/Express, I can ramp quickly on Python-heavy backends using the same API design, auth, and cloud deployment practices I use in production.');
+    }
+    if (/\b(terraform|devops|ci\/?cd|infrastructure)\b/.test(hay)) {
+      bits.push('I regularly ship Terraform-managed infrastructure and CI/CD pipelines (GitHub Actions / Azure) for zero-downtime releases on AWS and Vercel.');
+    }
+    if (/\b(wordpress|cms)\b/.test(hay)) {
+      bits.push('In addition, I have hands-on experience with WordPress/CMS-driven applications and custom integrations alongside my primary Next.js/Express stack.');
+    }
+    if (/\b(ai|llm|rag|genai|openai|langchain)\b/.test(hay)) {
+      bits.push('I have production experience integrating OpenAI, LangChain, and AI automation workflows — notably on OpenTools.ai for intelligent search and categorization.');
+    }
+    if (/\b(stripe|payment|subscription)\b/.test(hay)) {
+      bits.push('I have shipped Stripe payments and subscription flows in production e-commerce and marketplace products.');
+    }
+    return bits.join(' ');
+  }
 
-Sincerely,
-${CV.name}`;
+  function contactBlock() {
+    return `Best regards,
+
+${CV.name}
+Phone: ${CV.phone}
+Email: ${CV.email}
+LinkedIn: ${CV.linkedin}
+GitHub: ${CV.github}
+Portfolio: ${CV.portfolio}`;
+  }
+
+  function coverLetter(company, title, jd) {
+    const co = (company || '').trim();
+    const role = (title || 'Full Stack Developer').trim();
+    const greeting = co ? `Dear ${co} Hiring Team,` : 'Dear Hiring Manager,';
+    const atCompany = co ? ` at ${co}` : '';
+    const projects = pickProjects(role, jd);
+    // Only print URLs that came from portfolio — never invent resume links
+    const projectLines = projects
+      .map((p) => (p.url ? `${p.title} – ${p.blurb}\n${p.url}` : `${p.title} – ${p.blurb}`))
+      .join('\n');
+    const bridge = stackBridge(role, jd);
+    const skills = (CV.skills || 'Next.js, React.js, TypeScript, Node.js, Express.js, GraphQL, REST APIs, Prisma, MongoDB, PostgreSQL, Docker, AWS')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 16)
+      .join(', ');
+    const years = CV.yearsOfExperience || '6+ years';
+
+    return `${greeting}
+
+I am excited to apply for the ${role} position${atCompany}.
+
+${interestAngle(co, role, jd)}
+
+I am a full-stack developer with ${years} of production experience designing, developing, and deploying scalable web applications using ${skills}. I work across the stack — from database schema design and REST/GraphQL APIs to UI optimization, auth (JWT, OAuth2, NextAuth), and CI/CD on AWS, Vercel, and Docker. I have a proven ability to work independently, make technical decisions, and deliver business-critical features at scale.
+
+${bridge ? bridge + '\n\n' : ''}Relevant Projects
+
+${projectLines}
+
+I enjoy taking ownership of features from design through production, collaborating across engineering and product teams, and continuously learning new technologies. I believe my background in Next.js/Express full-stack development, AI-powered applications, and cloud-native systems would allow me to contribute effectively${co ? ` to ${co}` : ''}.
+
+Thank you for considering my application. I would welcome the opportunity to discuss how my experience can contribute to your engineering team.
+
+${contactBlock()}`;
+  }
+
+  async function coverLetterAsync(company, title, jd) {
+    // Optional Gemini polish: rewrite only the "interest" paragraph using the real JD.
+    let letter = coverLetter(company, title, jd);
+    if (!CONFIG.geminiKey || !jd || jd.length < 80) return letter;
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${CONFIG.geminiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text:
+              `Rewrite ONLY this one paragraph so it specifically references the company's product/mission from the job description. Keep 2-3 sentences, first person, professional, no markdown, no greeting.\n\nCompany: ${company}\nRole: ${title}\nJob description:\n${jd.slice(0, 1500)}\n\nParagraph to rewrite:\n${interestAngle(company, title, jd)}` }] }],
+          }),
+        }
+      );
+      const data = await res.json();
+      const polished = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (polished && polished.length > 40 && polished.length < 700) {
+        letter = letter.replace(interestAngle(company, title, jd), polished);
+      }
+    } catch (e) {
+      log('  Gemini cover-letter polish skipped:', e.message);
+    }
+    return letter;
   }
 
   // ======================= HELPERS =======================
@@ -258,11 +414,26 @@ ${CV.name}`;
       return false;
     }
 
-    // 1. Cover letter: the big textarea ("What interests you about working for this company?")
+    // 1. Cover letter: tailored to company + role + job description, with contact footer
+    const jd = scrapeJobDescription();
+
+    // REMOTE_ONLY: double-check the opened job panel / JD (card text can be incomplete)
+    if (CONFIG.REMOTE_ONLY) {
+      const panelText = `${scope.textContent || ''} ${jd || ''}`;
+      const onsiteOnly = /\b(on-?site only|in-?office only|office only)\b/i.test(panelText) &&
+        !/\bremote\b/i.test(panelText);
+      if (onsiteOnly || !isRemoteText(panelText)) {
+        log('  🚫 not a remote job — skipping');
+        findButtonByText(scope, /close|cancel|×/i)?.click();
+        scope.querySelector('[aria-label="Close"]')?.click();
+        return false;
+      }
+    }
     const textareas = [...scope.querySelectorAll('textarea')].filter(visible);
     if (textareas.length) {
-      setValue(textareas[0], coverLetter(company, title));
-      log('  ✍ cover letter filled');
+      const letter = await coverLetterAsync(company, title, jd);
+      setValue(textareas[0], letter);
+      log(`  ✍ cover letter filled (${letter.length} chars, jd=${jd ? 'yes' : 'no'})`);
     }
 
     // 2. Any extra question textareas/inputs — find their label text and answer from CV
@@ -410,6 +581,55 @@ ${CV.name}`;
            !CONFIG.TITLE_BLOCKLIST.some((k) => lower.includes(k));
   };
 
+  // Require an explicit remote signal; reject onsite-only / hybrid-only when REMOTE_ONLY.
+  function isRemoteText(text) {
+    const hay = (text || '').toLowerCase();
+    if (!hay) return false;
+    if (/\b(on-?site only|in-?office only|office only)\b/.test(hay) && !/\bremote\b/.test(hay)) return false;
+    if (/\bhybrid only\b/.test(hay) && !/\bremote\b/.test(hay)) return false;
+    return /\b(remote only|fully remote|100%\s*remote|remote\b|work from (home|anywhere)|wfh|distributed team)\b/.test(hay);
+  }
+
+  function jobIsRemote(job, jd = '') {
+    if (!CONFIG.REMOTE_ONLY) return true;
+    return isRemoteText(`${job.cardText || ''} ${job.title || ''} ${jd || ''}`);
+  }
+
+  // Set Wellfound location preference to "Only remote" so the feed itself is remote-first.
+  async function ensureRemoteFilter() {
+    if (!CONFIG.REMOTE_ONLY) return;
+    const already = [...document.querySelectorAll('button, [role="button"], span, div')]
+      .some((el) => visible(el) && /^only remote$/i.test(el.textContent.trim()) && el.textContent.trim().length < 20);
+    if (already) { log('📍 remote filter already active (Only remote)'); return; }
+
+    // Location oval defaults to "Worldwide" / "Remote OK" / similar — open it
+    const locBtn = [...document.querySelectorAll('button, [role="button"], [role="combobox"]')]
+      .filter(visible)
+      .find((el) => {
+        const t = el.textContent.trim();
+        return t.length < 40 && /^(worldwide|remote|only remote|some|location)/i.test(t);
+      });
+    if (!locBtn) { log('⚠ could not find location/remote filter control — relying on per-job checks'); return; }
+    locBtn.click();
+    await sleep(700);
+
+    const onlyRemote = await waitFor(
+      () => [...document.querySelectorAll('button, [role="option"], [role="menuitem"], label, li, div')]
+        .filter(visible)
+        .find((el) => /^only remote$/i.test(el.textContent.trim())),
+      4000
+    );
+    if (onlyRemote) {
+      onlyRemote.click();
+      log('📍 set filter: Only remote');
+      await sleep(2500); // let results refresh
+    } else {
+      log('⚠ "Only remote" option not found — relying on per-job remote checks');
+      // close any open menu
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    }
+  }
+
   // 2026 UI: job cards no longer carry an Apply button. Clicking the job link opens
   // an SPA overlay (URL gains ?job_listing_slug=…) with the "Apply to <Company>"
   // panel — a client-side route change, so this pasted script keeps running.
@@ -433,10 +653,13 @@ ${CV.name}`;
         const days = unit === 'day' ? n : unit === 'week' ? n * 7 : n * 30;
         if (days > 14) continue;
       }
+      const cardText = (row.textContent || '').replace(/\s+/g, ' ').trim();
+      // REMOTE_ONLY: skip cards that don't advertise remote
+      if (CONFIG.REMOTE_ONLY && !isRemoteText(cardText)) continue;
       const company = (row.querySelector('img[alt*="logo" i]')?.alt || '')
         .replace(/company logo/i, '').trim();
       const salary = (row.textContent.match(/(?:₹|\$|€)\s?[\d.,k]+\s?(?:[–-]\s?(?:₹|\$|€)?\s?[\d.,k]+)?k?/i) || [''])[0].trim();
-      rows.push({ href: a.href, title: cleanTitle(a.textContent), company, salary, linkEl: a });
+      rows.push({ href: a.href, title: cleanTitle(a.textContent), company, salary, linkEl: a, cardText });
     }
     return rows;
   }
@@ -475,17 +698,18 @@ ${CV.name}`;
   let applied = 0;
   const seen = new Set();
 
-  log(`Starting. DRY_RUN=${CONFIG.DRY_RUN}, max=${CONFIG.MAX_APPLICATIONS}`);
+  log(`Starting. DRY_RUN=${CONFIG.DRY_RUN}, max=${CONFIG.MAX_APPLICATIONS}, REMOTE_ONLY=${CONFIG.REMOTE_ONLY}`);
   log('Tip: keep this tab focused and do not navigate away.');
   await sleep(5000); // job cards render after load — don't declare the page empty too early
+  await ensureRemoteFilter();
 
   while (applied < CONFIG.MAX_APPLICATIONS) {
     const allRows = findJobRows();
-    const jobs = allRows.filter((j) => !seen.has(j.href) && titleOk(j.title));
+    const jobs = allRows.filter((j) => !seen.has(j.href) && titleOk(j.title) && jobIsRemote(j));
 
     if (!jobs.length) {
       // Diagnostics so failures are debuggable from the console output
-      log(`(this page: ${allRows.length} job cards found, 0 match filters` +
+      log(`(this page: ${allRows.length} remote job cards found, 0 match title filters` +
           (allRows.length ? ` — sample titles: ${allRows.slice(0, 3).map((j) => `"${j.title}"`).join(', ')}` : '') + ')');
 
       // Try to load more results on this page first
@@ -496,7 +720,7 @@ ${CV.name}`;
       for (let s = 0; s < 6 && !grew; s++) {
         window.scrollTo(0, document.body.scrollHeight);
         await sleep(3000);
-        grew = findJobRows().some((j) => !seen.has(j.href) && titleOk(j.title));
+        grew = findJobRows().some((j) => !seen.has(j.href) && titleOk(j.title) && jobIsRemote(j));
       }
       if (grew) continue;
 

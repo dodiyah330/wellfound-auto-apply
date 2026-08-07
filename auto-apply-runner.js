@@ -14,7 +14,7 @@
  */
 const path = require('path');
 const fs = require('fs');
-const { CV, geminiKey } = require('./config'); // personal data from .env, injected into the console scripts
+const { CV, geminiKey, projects } = require('./config'); // personal data from .env, injected into the console scripts
 // stealth patches the fingerprint leaks reCAPTCHA uses to flag automation; falls back to plain playwright
 let chromium;
 try {
@@ -136,7 +136,7 @@ function buildInjection() {
   // so no PII lives in the injected script itself
   return `(async () => {
     if (window.__aaBusy) return; window.__aaBusy = true;
-    window.__APPLY_CONFIG = ${JSON.stringify({ CV, geminiKey })};
+    window.__APPLY_CONFIG = ${JSON.stringify({ CV, geminiKey, projects })};
     try { await ${raw}
     } finally { window.__aaBusy = false; }
   })()`;
@@ -156,7 +156,8 @@ function buildInjection() {
       '--disable-backgrounding-occluded-windows', // keep timers full-speed while off-screen
       '--disable-renderer-backgrounding',
       '--disable-popup-blocking', // naukri script opens each job in a popup it controls
-      ...(LOGIN_MODE ? [] : ['--window-position=-32000,-32000']),
+      // Keep dry-run / login on-screen so you can watch; only live runs go off-screen.
+      ...(LIVE ? ['--window-position=-32000,-32000'] : []),
     ],
   });
   const mainPage = ctx.pages()[0] || (await ctx.newPage());
