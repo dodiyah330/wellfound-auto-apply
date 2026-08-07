@@ -25,11 +25,10 @@
   // ======================= CONFIG =======================
   const CONFIG = {
     DRY_RUN: true,             // true = fill forms but never click Send. Flip to false when ready.
-    MAX_APPLICATIONS: 50,      // stop after this many applications this run (runner overrides with 50/day cap minus today's count)
-    // 8-20s tripped Wellfound's DataDome bot-check on Jul 31 — human pace or bust.
-    // 50 apps × ~1.5-3 min ≈ 1.5-2.5h, well inside the runner's 100-min window per batch.
-    MIN_DELAY_MS: 60000,       // wait between applications (randomized between min/max)
-    MAX_DELAY_MS: 150000,
+    MAX_APPLICATIONS: 3,       // per-run cap (runner overrides; keep tiny to avoid account limits)
+    // High volume got the account restricted — stay slow. ~3–7 min between applies.
+    MIN_DELAY_MS: 180000,
+    MAX_DELAY_MS: 420000,
     geminiKey: __CFG.geminiKey || '',   // optional: Gemini API key for unmatched questions
 
     // Job titles to apply to (case-insensitive substring match on the job title)
@@ -49,6 +48,9 @@
     ],
     // Only apply to remote jobs (skip onsite / hybrid-only)
     REMOTE_ONLY: true,
+    // When true: ignore TITLE_KEYWORDS / TITLE_BLOCKLIST — apply to every remote job,
+    // sorted newest-posted first.
+    APPLY_ALL_REMOTE: true,
   };
 
   // ======================= CV DATA (from .env via the runner) =======================
@@ -99,7 +101,8 @@
   // ============== COVER LETTER (company + title + JD aware) ==============
   const PROJECTS = Array.isArray(__CFG.projects) ? __CFG.projects : [];
 
-  function scrapeJobDescription() {
+  function scrapeJobDescription(scope) {
+    const root = scope || document;
     const selectors = [
       '[data-test="JobDescription"]',
       '[class*="jobDescription" i]',
@@ -108,14 +111,34 @@
       '[class*="description" i]',
     ];
     for (const sel of selectors) {
-      const el = document.querySelector(sel);
+      const el = root.querySelector(sel);
       const text = (el?.innerText || '').trim();
-      if (text.length > 120) return text.slice(0, 2500);
+      // Ignore feed chrome like "See jobs best suited to your profile first"
+      if (text.length > 120 && !/^see jobs best suited/i.test(text)) return text.slice(0, 2500);
     }
-    // Fallback: grab a chunk of the job panel / page body around "About the job"
-    const body = (document.body?.innerText || '');
-    const m = body.match(/About the (?:job|role)([\s\S]{80,1800})/i);
-    return (m ? m[1] : body.slice(0, 1800)).trim();
+    const body = (root.innerText || document.body?.innerText || '');
+    const m = body.match(/About the (?:job|role)\s*([\s\S]{80,1800})/i);
+    if (m) return m[1].trim();
+    // Last resort: strip known chrome lines
+    return body
+      .split('\n')
+      .filter((l) => l.trim().length > 40 && !/see jobs best suited|ready to interview|applications/i.test(l))
+      .join('\n')
+      .slice(0, 1800)
+      .trim();
+  }
+
+  function clickLikeHuman(el) {
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    try { el.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    const opts = { bubbles: true, cancelable: true, view: window, buttons: 1, clientX: 5, clientY: 5 };
+    for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      const Ctor = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new Ctor(type, opts));
+    }
+    // React 17+ often listens on root — native click() as final fallback
+    try { el.click(); } catch (e) { /* ignore */ }
   }
 
   function projectKey(p) {
@@ -386,15 +409,42 @@ ${contactBlock()}`;
     alreadyApplied: /applied/i,
   };
 
+  // Search-filter UI labels — never treat these as application answers.
+  const FILTER_UI_RE = /^(no remote jobs|include remote jobs|only remote jobs|worldwide|distributed teams|show remote jobs|only show companies)/i;
+
+  function closeJobUi(scope) {
+    findButtonByText(scope || document, /close|cancel|×/i)?.click();
+    (scope || document).querySelector?.('[aria-label="Close"]')?.click();
+    document.querySelector('button[aria-label="Close" i]')?.click();
+  }
+
   // ======================= APPLY TO ONE JOB (inside opened modal/pane) =======================
   async function fillAndSubmit(company, title) {
+    // Abort immediately if Wellfound is rate-limiting / restricting the account
+    const pageBite = (document.body?.innerText || '').slice(0, 4000);
+    if (/access is temporarily restricted|account (has been )?restricted|temporarily restricted|too many applications|application limit|you've reached|rate limit|blocked from applying|slow down|unusual activity/i.test(pageBite)) {
+      log('  🛑 account/application restriction detected — stopping');
+      throw new Error('WELLFOUND_RESTRICTED');
+    }
+
     // several overlays match the modal selector — pick the one that IS the apply
-    // panel ("Apply to <Company>" + cover-letter textarea), not the page shell
+    // panel ("Apply to <Company>" + cover-letter textarea), not the page shell / filters
     const modal = await waitFor(() => {
       const dialogs = [...document.querySelectorAll(SELECTORS.modal)];
-      return dialogs.find((d) => /apply to /i.test(d.textContent) && d.querySelector('textarea')) ||
-             dialogs.find((d) => /apply to /i.test(d.textContent)) || // panel with only radio/select questions, no cover-letter box
-             dialogs.find((d) => d.querySelector('textarea'));
+      const scored = dialogs
+        .filter((d) => visible(d) && /apply to /i.test(d.textContent || ''))
+        .map((d) => {
+          const t = d.textContent || '';
+          let score = 0;
+          if (/apply to /i.test(t)) score += 5;
+          if (d.querySelector('textarea')) score += 5;
+          if (/what interests you/i.test(t)) score += 3;
+          // Penalize the jobs-feed filter chrome that also lives in dialogs
+          if (FILTER_UI_RE.test(t) || /include remote jobs|no remote jobs/i.test(t)) score -= 20;
+          return { d, score };
+        })
+        .sort((a, b) => b.score - a.score);
+      return scored.find((x) => x.score >= 5)?.d || null;
     });
     // No apply modal → we're on a bare job page (full navigation, e.g. from a
     // non-SPA search page). The page-level "Apply" button only OPENS the panel;
@@ -409,41 +459,62 @@ ${contactBlock()}`;
     // → Send is disabled, nothing we fill changes that. Skip immediately.
     if (/not accepting applications from your (current )?location/i.test(scope.textContent)) {
       log('  🚫 location-blocked by company — skipping');
-      findButtonByText(scope, /close|cancel|×/i)?.click();
-      scope.querySelector('[aria-label="Close"]')?.click();
+      closeJobUi(scope);
       return false;
     }
 
     // 1. Cover letter: tailored to company + role + job description, with contact footer
-    const jd = scrapeJobDescription();
+    const jd = scrapeJobDescription(scope);
 
-    // REMOTE_ONLY: double-check the opened job panel / JD (card text can be incomplete)
+    // External ATS — Wellfound "Apply" won't land on /jobs/applications
+    if (/please apply (here|at)|apply (via|on|at) https?:\/\/|dover\.com|greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com/i.test(jd + ' ' + (scope.textContent || ''))) {
+      log('  🚫 external ATS apply link — skipping (not a Wellfound submit)');
+      closeJobUi(scope);
+      return false;
+    }
+
+    // REMOTE_ONLY: skip clear onsite-only. With APPLY_ALL_REMOTE, don't require a
+    // "Remote" chip in the panel (many listings only show it on the card).
     if (CONFIG.REMOTE_ONLY) {
       const panelText = `${scope.textContent || ''} ${jd || ''}`;
-      const onsiteOnly = /\b(on-?site only|in-?office only|office only)\b/i.test(panelText) &&
-        !/\bremote\b/i.test(panelText);
-      if (onsiteOnly || !isRemoteText(panelText)) {
+      if (isClearlyOnsite(panelText)) {
+        log('  🚫 onsite-only job — skipping');
+        closeJobUi(scope);
+        return false;
+      }
+      if (!CONFIG.APPLY_ALL_REMOTE && !isRemoteText(panelText)) {
         log('  🚫 not a remote job — skipping');
-        findButtonByText(scope, /close|cancel|×/i)?.click();
-        scope.querySelector('[aria-label="Close"]')?.click();
+        closeJobUi(scope);
         return false;
       }
     }
+
+    // Prefer the "What interests you…" box; never leave the real cover-letter blank
     const textareas = [...scope.querySelectorAll('textarea')].filter(visible);
-    if (textareas.length) {
+    const coverBox =
+      textareas.find((el) => /interest|cover|why|about working/i.test(labelTextOf(el))) ||
+      textareas[0];
+    if (coverBox) {
       const letter = await coverLetterAsync(company, title, jd);
-      setValue(textareas[0], letter);
+      setValue(coverBox, letter);
+      // Playwright bridge re-types this so React state is committed before Apply
+      window.__aaCoverLetter = letter;
       log(`  ✍ cover letter filled (${letter.length} chars, jd=${jd ? 'yes' : 'no'})`);
+    } else {
+      log('  ⚠ no cover-letter textarea in apply panel — skipping');
+      closeJobUi(scope);
+      return false;
     }
 
     // 2. Any extra question textareas/inputs — find their label text and answer from CV
     const extraFields = [
-      ...textareas.slice(1),
+      ...textareas.filter((el) => el !== coverBox),
       ...[...scope.querySelectorAll('input[type="text"]:not([value])')].filter(visible),
     ];
     for (const field of extraFields) {
       const label = labelTextOf(field);
-      if (/search/i.test(label)) continue; // page search box, not an application question
+      if (/search/i.test(label) || FILTER_UI_RE.test(label)) continue;
+      if (/interest|cover|why|about working/i.test(label)) continue; // already filled as cover letter
       const answer = await answerQuestion(label);
       // unknown question + optional field → leave blank rather than paste a generic paragraph
       const required = field.required || field.getAttribute('aria-required') === 'true' || /\*/.test(label);
@@ -498,16 +569,13 @@ ${contactBlock()}`;
     }
 
     // 3b. Dropdowns / radios / checkboxes — relocation, work-auth, location pickers etc.
-    // Preference order: my city → my country → any "yes / willing / open to" style option.
-    const YES = /yes|willing|open to|agree|relocat|remote|immediat|i am able|i can/i;
+    // Do NOT match bare "remote" — that was clicking Wellfound search-filter radios.
+    const YES = /\byes\b|willing|open to|agree|relocat|immediat|i am able|i can/i;
     const NO_PLACEHOLDER = /^select|^choose|^--|^pick/i;
 
     for (const sel of [...scope.querySelectorAll('select')].filter(visible)) {
       const opts = [...sel.options].filter((o) => o.value && !NO_PLACEHOLDER.test(o.text.trim()));
       if (!opts.length) continue;
-      // "Yes / willing to relocate" wins first; for location pickers, whatever
-      // location the job lists is fine (opts[0] is the job's own location) —
-      // never leave a location/relocation dropdown unanswered.
       const pick =
         opts.find((o) => YES.test(o.text)) ||
         opts.find((o) => CV.location && o.text.toLowerCase().includes(CV.location.split(',')[0].trim().toLowerCase())) ||
@@ -518,10 +586,13 @@ ${contactBlock()}`;
 
     const radioGroups = {};
     for (const r of [...scope.querySelectorAll('input[type="radio"]')].filter(visible)) {
-      (radioGroups[r.name || labelTextOf(r)] ||= []).push(r);
+      const lab = labelTextOf(r);
+      if (FILTER_UI_RE.test(lab)) continue; // jobs-feed remote preference radios
+      (radioGroups[r.name || lab] ||= []).push(r);
     }
     for (const group of Object.values(radioGroups)) {
       const groupCtx = (group[0].closest('fieldset')?.textContent || group.map((r) => labelTextOf(r)).join(' ')).slice(0, 200);
+      if (FILTER_UI_RE.test(groupCtx) || /include remote jobs|no remote jobs|only remote jobs/i.test(groupCtx)) continue;
       let pick = null;
       if (/gender|^sex\b/i.test(groupCtx)) {
         pick = group.find((r) => { const l = labelTextOf(r); return /male/i.test(l) && !/female/i.test(l); });
@@ -535,53 +606,97 @@ ${contactBlock()}`;
 
     for (const cb of [...scope.querySelectorAll('input[type="checkbox"]')].filter(visible)) {
       const own = labelTextOf(cb);
-      // Question text around the checkbox group (fieldset legend or nearby container)
+      if (FILTER_UI_RE.test(own)) continue;
       const groupText = (cb.closest('fieldset')?.querySelector('legend')?.textContent ||
                          cb.closest('fieldset, [role="group"]')?.textContent || '').trim();
+      if (FILTER_UI_RE.test(groupText) || /include remote jobs|distributed teams/i.test(groupText)) continue;
       const isLocationQuestion = /relocat|locat|city|office|work from|based in|move to/i.test(groupText);
-      // Tick if: it's an agree/authorize/relocate box, OR it belongs to a location
-      // question — any city the job lists is fine, I'll relocate there.
-      // Still never blind-check unrelated boxes (newsletters etc.).
       if (!cb.checked &&
-          (isLocationQuestion || /relocat|agree|confirm|authoriz|terms|acknowledge|remote/i.test(own))) {
+          (isLocationQuestion || /relocat|agree|confirm|authoriz|terms|acknowledge/i.test(own))) {
         cb.click();
         log(`  ☑ checked "${own.slice(0, 50)}"`);
       }
     }
 
-    // 4. Send — poll for it, the modal sometimes renders the button late
-    const sendBtn = await waitFor(() => findButtonByText(scope, SELECTORS.sendButtonText), 12000);
+    // 4. Send — Apply button INSIDE the apply panel (not feed filters)
+    await sleep(800); // let React finish validating after setValue
+    const findSend = () => {
+      const btns = [...scope.querySelectorAll('button, a[role="button"], [type="submit"]')]
+        .filter((b) => visible(b) && !b.disabled && SELECTORS.sendButtonText.test(b.textContent.trim()));
+      return btns.find((b) => /^apply$/i.test(b.textContent.trim())) ||
+             btns.find((b) => /^(send|submit|send application)$/i.test(b.textContent.trim())) ||
+             null;
+    };
+    let sendBtn = await waitFor(findSend, 12000);
     if (!sendBtn) {
-      // tell "button exists but disabled" (blocked application) apart from "selector miss"
       const disabledBtn = [...scope.querySelectorAll('button, [type="submit"]')]
         .find((b) => SELECTORS.sendButtonText.test(b.textContent.trim()) && b.disabled);
       log(disabledBtn
         ? '  🚫 Send button is disabled (application blocked) — skipping'
         : '  ⚠ no Send button found after waiting — skipping');
-      findButtonByText(scope, /close|cancel|×/i)?.click();
-      scope.querySelector('[aria-label="Close"]')?.click();
+      closeJobUi(scope);
       return false;
     }
     if (CONFIG.DRY_RUN) {
       log('  🔍 DRY_RUN — would click:', sendBtn.textContent.trim());
-      // close the modal so the loop can continue
-      findButtonByText(scope, /close|cancel|×/i)?.click();
-      scope.querySelector('[aria-label="Close"]')?.click();
+      closeJobUi(scope);
       return true;
     }
-    sendBtn.click();
-    log('  ✅ application sent');
-    return true;
+
+    // LIVE submit must go through Playwright (real trusted click + GraphQL CreateJobApplication).
+    // In-page el.click() was logging false "panel-applied" successes that never hit /jobs/applications.
+    sendBtn.setAttribute('data-aa-submit', '1');
+    if (typeof window.__aaPwSubmitApply === 'function') {
+      log('  🖱 Playwright submitting Apply (waiting for CreateJobApplication)…');
+      let result = null;
+      try {
+        result = await window.__aaPwSubmitApply();
+      } catch (e) {
+        log('  ⚠ Playwright submit error: ' + (e && e.message ? e.message : e));
+      }
+      if (result && result.ok) {
+        log(`  ✅ application confirmed (graphql) op=CreateJobApplication status=${result.status || 200}`);
+        return true;
+      }
+      const ops = result && result.seenOps && result.seenOps.length
+        ? ` seenOps=[${result.seenOps.join(',')}]`
+        : '';
+      const btns = result && result.buttons && result.buttons.length
+        ? ` buttons=[${result.buttons.join(' | ')}]`
+        : '';
+      const detail = result && result.body ? ` body=${String(result.body).slice(0, 120)}` : '';
+      log(`  ⚠ Playwright submit failed (${(result && result.reason) || 'unknown'})${ops}${btns}${detail} — not counting`);
+      closeJobUi(scope);
+      return false;
+    }
+
+    // Fallback when not running under the Playwright runner (manual DevTools paste)
+    log('  🖱 fallback in-page click (no Playwright bridge)');
+    clickLikeHuman(sendBtn);
+    const beforeSnack = (document.body?.innerText || '').slice(0, 4000);
+    const ok = await waitFor(() => {
+      const bite = (document.body?.innerText || '').slice(0, 6000);
+      if (!/application sent/i.test(beforeSnack) && /application sent/i.test(bite)) return 'toast-sent';
+      return null;
+    }, 10000);
+    if (ok) {
+      log(`  ✅ application confirmed (${ok})`);
+      return true;
+    }
+    log('  ⚠ Apply clicked but no confirmation — not counting as sent');
+    closeJobUi(scope);
+    return false;
   }
 
   // ======================= MAIN LOOP =======================
   const titleOk = (t) => {
+    if (CONFIG.APPLY_ALL_REMOTE && CONFIG.REMOTE_ONLY) return true;
     const lower = t.toLowerCase();
     return CONFIG.TITLE_KEYWORDS.some((k) => lower.includes(k)) &&
            !CONFIG.TITLE_BLOCKLIST.some((k) => lower.includes(k));
   };
 
-  // Require an explicit remote signal; reject onsite-only / hybrid-only when REMOTE_ONLY.
+  // Positive remote signal (panel/JD). Card text is often incomplete, so listing is looser.
   function isRemoteText(text) {
     const hay = (text || '').toLowerCase();
     if (!hay) return false;
@@ -590,42 +705,112 @@ ${contactBlock()}`;
     return /\b(remote only|fully remote|100%\s*remote|remote\b|work from (home|anywhere)|wfh|distributed team)\b/.test(hay);
   }
 
+  function isClearlyOnsite(text) {
+    const hay = (text || '').toLowerCase();
+    return /\b(on-?site only|in-?office only|office only)\b/.test(hay) && !/\bremote\b/.test(hay);
+  }
+
   function jobIsRemote(job, jd = '') {
     if (!CONFIG.REMOTE_ONLY) return true;
+    // When applying to all remotes: don't drop cards for missing "Remote" chip —
+    // the open-panel check still enforces remote before submit.
+    if (CONFIG.APPLY_ALL_REMOTE) {
+      return !isClearlyOnsite(`${job.cardText || ''} ${job.title || ''} ${jd || ''}`);
+    }
     return isRemoteText(`${job.cardText || ''} ${job.title || ''} ${jd || ''}`);
   }
 
-  // Set Wellfound location preference to "Only remote" so the feed itself is remote-first.
+  // Age in days (fractional for hours/minutes). Lower = newer. Missing stamp → mid priority.
+  function postedAgeDays(text) {
+    const hay = text || '';
+    if (/just now|moments? ago|today\b/i.test(hay)) return 0;
+    const m = hay.match(/(?:posted\s+)?(?:about\s+)?(\d+)\+?\s*(minute|hour|day|week|month)s?\s+ago/i);
+    if (!m) return 3; // unknown — after very fresh, before week-old
+    const n = +m[1];
+    const u = m[2].toLowerCase();
+    if (u.startsWith('minute')) return n / (60 * 24);
+    if (u.startsWith('hour')) return n / 24;
+    if (u.startsWith('day')) return n;
+    if (u.startsWith('week')) return n * 7;
+    return n * 30;
+  }
+
+  // Set Wellfound location preference to "Only remote jobs" so the feed itself is remote-first.
   async function ensureRemoteFilter() {
     if (!CONFIG.REMOTE_ONLY) return;
-    const already = [...document.querySelectorAll('button, [role="button"], span, div')]
-      .some((el) => visible(el) && /^only remote$/i.test(el.textContent.trim()) && el.textContent.trim().length < 20);
-    if (already) { log('📍 remote filter already active (Only remote)'); return; }
+    const already = [...document.querySelectorAll('button, [role="button"], label, span')]
+      .some((el) => visible(el) && /only remote jobs/i.test(el.textContent.trim()) &&
+        (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-pressed') === 'true' ||
+         el.matches?.('input:checked') || /✓|✔/.test(el.textContent)));
+    // Also: a visible selected chip saying Only remote
+    const chip = [...document.querySelectorAll('button, [role="button"]')]
+      .find((el) => visible(el) && /^only remote( jobs)?$/i.test(el.textContent.trim()) && el.textContent.trim().length < 24);
+    if (chip) { log('📍 remote filter already active (Only remote)'); return; }
 
-    // Location oval defaults to "Worldwide" / "Remote OK" / similar — open it
+    // Click a radio/label "Only remote jobs" if already in the DOM (filter panel open)
+    const direct = [...document.querySelectorAll('label, button, [role="radio"], [role="option"], span')]
+      .filter(visible)
+      .find((el) => /^only remote jobs$/i.test(el.textContent.trim()));
+    if (direct) {
+      direct.click();
+      log('📍 set filter: Only remote jobs');
+      await sleep(2500);
+      return;
+    }
+
+    // Location oval defaults to "Worldwide" / "Remote" — open it
     const locBtn = [...document.querySelectorAll('button, [role="button"], [role="combobox"]')]
       .filter(visible)
       .find((el) => {
         const t = el.textContent.trim();
-        return t.length < 40 && /^(worldwide|remote|only remote|some|location)/i.test(t);
+        return t.length < 48 && /^(worldwide|remote|only remote|location|india|united)/i.test(t);
       });
     if (!locBtn) { log('⚠ could not find location/remote filter control — relying on per-job checks'); return; }
     locBtn.click();
-    await sleep(700);
+    await sleep(800);
 
     const onlyRemote = await waitFor(
-      () => [...document.querySelectorAll('button, [role="option"], [role="menuitem"], label, li, div')]
+      () => [...document.querySelectorAll('button, [role="option"], [role="menuitem"], [role="radio"], label, li, div, span')]
         .filter(visible)
-        .find((el) => /^only remote$/i.test(el.textContent.trim())),
+        .find((el) => /^only remote( jobs)?$/i.test(el.textContent.trim())),
       4000
     );
     if (onlyRemote) {
       onlyRemote.click();
-      log('📍 set filter: Only remote');
-      await sleep(2500); // let results refresh
+      log('📍 set filter: Only remote jobs');
+      await sleep(2500);
     } else {
       log('⚠ "Only remote" option not found — relying on per-job remote checks');
-      // close any open menu
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    }
+  }
+
+  // Prefer "Most recent" / newest sort on the jobs feed when available.
+  async function ensureNewestSort() {
+    const sortBtn = [...document.querySelectorAll('button, [role="button"], [role="combobox"]')]
+      .filter(visible)
+      .find((el) => {
+        const t = el.textContent.trim();
+        return t.length < 40 && /sort|most recent|newest|recommended|best match/i.test(t);
+      });
+    if (!sortBtn) return;
+    if (/most recent|newest|date/i.test(sortBtn.textContent)) {
+      log('📅 sort already: ' + sortBtn.textContent.trim().slice(0, 30));
+      return;
+    }
+    sortBtn.click();
+    await sleep(600);
+    const opt = await waitFor(
+      () => [...document.querySelectorAll('button, [role="option"], [role="menuitem"], li, div, span')]
+        .filter(visible)
+        .find((el) => /^(most recent|newest|date posted|recently posted)$/i.test(el.textContent.trim())),
+      3000
+    );
+    if (opt) {
+      opt.click();
+      log('📅 set sort: ' + opt.textContent.trim());
+      await sleep(2000);
+    } else {
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     }
   }
@@ -635,32 +820,35 @@ ${contactBlock()}`;
   // panel — a client-side route change, so this pasted script keeps running.
   function findJobRows() {
     const rows = [];
+    const seenHref = new Set();
     for (const a of document.querySelectorAll('a[href*="/jobs/"]')) {
       // real job links look like /jobs/4491644-some-slug (nav "Jobs" link has no id)
       if (!/\/jobs\/\d/.test(a.getAttribute('href') || '')) continue;
       if (!visible(a) || a.textContent.trim().length < 4) continue;
+      const href = a.href.split('?')[0];
+      if (seenHref.has(href)) continue;
+      seenHref.add(href);
       let row = a.closest('div');
       for (let i = 0; i < 5 && row && row.textContent.trim().length < 60; i++) row = row.parentElement;
       row = row || a.parentElement;
       // already applied? the card shows an "Applied" stamp
       if (SELECTORS.alreadyApplied.test([...row.querySelectorAll('button, span')].map((e) => e.textContent.trim()).find((t) => /^applied$/i.test(t)) || '')) continue;
-      // only fresh jobs: skip anything posted more than 14 days ago (cards without a
-      // "posted X ago" stamp are kept — wellfound delists stale jobs anyway)
-      const posted = row.textContent.match(/posted (?:about )?(\d+)\+? ?(day|week|month)s? ago/i);
-      if (posted) {
-        const n = +posted[1];
-        const unit = posted[2].toLowerCase();
-        const days = unit === 'day' ? n : unit === 'week' ? n * 7 : n * 30;
-        if (days > 14) continue;
-      }
       const cardText = (row.textContent || '').replace(/\s+/g, ' ').trim();
-      // REMOTE_ONLY: skip cards that don't advertise remote
-      if (CONFIG.REMOTE_ONLY && !isRemoteText(cardText)) continue;
+      const ageDays = postedAgeDays(cardText);
+      // only fresh jobs: skip anything posted more than 14 days ago
+      if (ageDays > 14) continue;
+      // REMOTE_ONLY listing: drop clear onsite-only cards; panel re-checks before submit
+      if (CONFIG.REMOTE_ONLY) {
+        if (isClearlyOnsite(cardText)) continue;
+        if (!CONFIG.APPLY_ALL_REMOTE && !isRemoteText(cardText)) continue;
+      }
       const company = (row.querySelector('img[alt*="logo" i]')?.alt || '')
         .replace(/company logo/i, '').trim();
       const salary = (row.textContent.match(/(?:₹|\$|€)\s?[\d.,k]+\s?(?:[–-]\s?(?:₹|\$|€)?\s?[\d.,k]+)?k?/i) || [''])[0].trim();
-      rows.push({ href: a.href, title: cleanTitle(a.textContent), company, salary, linkEl: a, cardText });
+      rows.push({ href, title: cleanTitle(a.textContent), company, salary, linkEl: a, cardText, ageDays });
     }
+    // Newest posted first (hours/minutes beat days)
+    rows.sort((a, b) => a.ageDays - b.ageDays || a.title.localeCompare(b.title));
     return rows;
   }
 
@@ -698,19 +886,20 @@ ${contactBlock()}`;
   let applied = 0;
   const seen = new Set();
 
-  log(`Starting. DRY_RUN=${CONFIG.DRY_RUN}, max=${CONFIG.MAX_APPLICATIONS}, REMOTE_ONLY=${CONFIG.REMOTE_ONLY}`);
-  log('Tip: keep this tab focused and do not navigate away.');
+  log(`Starting. DRY_RUN=${CONFIG.DRY_RUN}, max=${CONFIG.MAX_APPLICATIONS}, REMOTE_ONLY=${CONFIG.REMOTE_ONLY}, APPLY_ALL_REMOTE=${CONFIG.APPLY_ALL_REMOTE}`);
+  log('Tip: keep this tab focused and do not navigate away. Applying newest remote jobs first.');
   await sleep(5000); // job cards render after load — don't declare the page empty too early
   await ensureRemoteFilter();
+  await ensureNewestSort();
 
   while (applied < CONFIG.MAX_APPLICATIONS) {
-    const allRows = findJobRows();
+    const allRows = findJobRows(); // already sorted newest-first
     const jobs = allRows.filter((j) => !seen.has(j.href) && titleOk(j.title) && jobIsRemote(j));
 
     if (!jobs.length) {
       // Diagnostics so failures are debuggable from the console output
-      log(`(this page: ${allRows.length} remote job cards found, 0 match title filters` +
-          (allRows.length ? ` — sample titles: ${allRows.slice(0, 3).map((j) => `"${j.title}"`).join(', ')}` : '') + ')');
+      log(`(this page: ${allRows.length} remote job cards found, 0 still to try` +
+          (allRows.length ? ` — newest samples: ${allRows.slice(0, 3).map((j) => `"${j.title}" (~${j.ageDays.toFixed(1)}d)`).join(', ')}` : '') + ')');
 
       // Try to load more results on this page first
       const more = findButtonByText(document, /load more|show more/i); // "next" is too generic — could hit a form's Next button
@@ -725,28 +914,52 @@ ${contactBlock()}`;
       if (grew) continue;
 
       // Page exhausted → search globally across role pages
-      if (await goToNextSearchPage()) continue;
+      if (await goToNextSearchPage()) {
+        await ensureRemoteFilter();
+        await ensureNewestSort();
+        continue;
+      }
       log('All search pages exhausted. Done.');
       break;
     }
 
     const job = jobs[0];
     seen.add(job.href);
-    log(`▶ Applying: ${job.title} @ ${job.company || '?'} | ${job.href} | ${job.salary || ''}`);
+    log(`▶ Applying: ${job.title} @ ${job.company || '?'} | ${job.href} | ${job.salary || ''} | ~${job.ageDays.toFixed(1)}d ago`);
     job.linkEl.scrollIntoView({ block: 'center' });
     await sleep(500);
-    job.linkEl.click(); // SPA overlay opens with the "Apply to <Company>" panel
+    // Stay in ONE tab — target=_blank opens extras and each tab re-injects the script.
+    try {
+      job.linkEl.removeAttribute('target');
+      const u = new URL(job.href, location.origin);
+      if (window.next?.router?.push) {
+        await window.next.router.push(u.pathname + u.search + u.hash);
+      } else {
+        job.linkEl.click();
+      }
+    } catch (e) {
+      job.linkEl.removeAttribute('target');
+      job.linkEl.click();
+    }
     await sleep(3000);
 
-    const ok = await fillAndSubmit(job.company || getCompany(), job.title);
+    let ok = false;
+    try {
+      ok = await fillAndSubmit(job.company || getCompany(), job.title);
+    } catch (e) {
+      if (/WELLFOUND_RESTRICTED/i.test(String(e && e.message || e))) {
+        log('🛑 Stopping run — Wellfound restricted this account. Wait before applying again.');
+        break;
+      }
+      throw e;
+    }
     if (ok) {
       applied++;
       log(`  progress: ${applied}/${CONFIG.MAX_APPLICATIONS}`);
     }
     // close the job overlay (top-right ✕) so the next card is clickable
     await sleep(1000);
-    (document.querySelector('button[aria-label="Close" i], [class*="Modal" i] button[class*="close" i]') ||
-      findButtonByText(document, /^×$|^✕$/))?.click();
+    closeJobUi();
     await sleep(1000);
     await humanDelay();
   }

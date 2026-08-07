@@ -1,12 +1,12 @@
 # Secrets / personal data
-.env
-.env.local
 
 # Runtime artifacts
 applications.csv
 applications-old.csv
 apply-state-*.json
+apply-cooldown-*.json
 auto-apply-*.log
+blocked-step-*.png
 *.log
 
 # Browser profiles (saved sessions)
@@ -20,4 +20,4 @@ node_modules/
 .DS_Store
 *.swp
 .idea/
-.vscode/
+config.bat

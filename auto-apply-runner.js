@@ -60,9 +60,14 @@ const SITES = {
     searches: ['https://wellfound.com/jobs'],
     loginUrl: 'https://wellfound.com/login',
     injectOn: (url) => /wellfound\.com/.test(url),
-    submittedRe: /application sent|DRY_RUN — would click/i,
+    // Only count GraphQL-confirmed submits (or dry-run). "application sent (panel-applied)" was a false positive.
+    submittedRe: /application confirmed \(graphql\) op=CreateJobApplication|DRY_RUN — would click/i,
     storeKey: null, // wellfound script keeps no localStorage state
-    dailyCap: 50,
+    // Account was restricted after high volume — keep this low.
+    dailyCap: 10,
+    perRunCap: 3,
+    minDelayMs: 180000,  // 3 min
+    maxDelayMs: 420000,  // 7 min
   },
   naukri: {
     script: 'naukri-auto-apply.js',
@@ -92,17 +97,36 @@ if (!site) {
   process.exit(1);
 }
 
-// Hard daily cap per site, tracked across runs in a state file — multiple logons in
-// one day resume the count instead of restarting it, and stop dead at the cap.
-const DAILY_CAP = site.dailyCap || 50;
+// Hard daily + per-run caps, tracked across runs in a state file.
+const DAILY_CAP = site.dailyCap || 10;
+const PER_RUN_CAP = site.perRunCap || DAILY_CAP;
 const STATE_FILE = path.join(__dirname, `apply-state-${SITE_ARG}.json`);
+const COOLDOWN_FILE = path.join(__dirname, `apply-cooldown-${SITE_ARG}.json`);
 const todayKey = new Date().toDateString();
 let dayState = { date: todayKey, count: 0 };
 try { const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8').replace(/^﻿/, '')); if (s.date === todayKey) dayState = s; } catch (e) {}
 const bumpDayCount = () => { dayState.count++; try { fs.writeFileSync(STATE_FILE, JSON.stringify(dayState)); } catch (e) {} };
-const TARGET = DAILY_CAP - dayState.count;
+const TARGET = Math.max(0, Math.min(PER_RUN_CAP, DAILY_CAP - dayState.count));
 const MAX_RUNTIME_MS = 100 * 60 * 1000;
 const IDLE_ROTATE_MS = 4 * 60 * 1000;
+
+const RESTRICTED_RE = /access is temporarily restricted|account (has been )?restricted|temporarily restricted|too many applications|application limit|slow down|unusual activity|try again later|you've reached|rate limit|suspended|blocked from applying/i;
+
+function setCooldown(hours, reason) {
+  const until = Date.now() + hours * 60 * 60 * 1000;
+  try { fs.writeFileSync(COOLDOWN_FILE, JSON.stringify({ until, reason, at: new Date().toISOString() })); } catch (e) {}
+  log(`COOLDOWN set for ${hours}h — ${reason}`);
+}
+function cooldownActive() {
+  try {
+    const c = JSON.parse(fs.readFileSync(COOLDOWN_FILE, 'utf8'));
+    if (c.until && Date.now() < c.until) {
+      const hrs = ((c.until - Date.now()) / 3600000).toFixed(1);
+      return `${c.reason || 'rate limit'} (${hrs}h left)`;
+    }
+  } catch (e) {}
+  return null;
+}
 
 const log = (msg) => console.log(`[${new Date().toLocaleString()}] [${SITE_ARG}] ${msg}`);
 
@@ -128,10 +152,14 @@ function logApplication(job) {
 // Patch the console script: our DRY_RUN flag, our per-run target, and a busy-guard
 // so a second injection while one is still running becomes a no-op.
 function buildInjection() {
+  const minD = site.minDelayMs || 180000;
+  const maxD = site.maxDelayMs || 420000;
   const raw = fs
     .readFileSync(path.join(__dirname, site.script), 'utf8')
     .replace(/DRY_RUN: true/, `DRY_RUN: ${!LIVE}`)
-    .replace(/MAX_APPLICATIONS: \d+/, `MAX_APPLICATIONS: ${TARGET}`);
+    .replace(/MAX_APPLICATIONS: \d+/, `MAX_APPLICATIONS: ${TARGET}`)
+    .replace(/MIN_DELAY_MS: \d+/, `MIN_DELAY_MS: ${minD}`)
+    .replace(/MAX_DELAY_MS: \d+/, `MAX_DELAY_MS: ${maxD}`);
   // the console script reads its personal data from window.__APPLY_CONFIG (from .env),
   // so no PII lives in the injected script itself
   return `(async () => {
@@ -143,23 +171,180 @@ function buildInjection() {
 }
 
 (async () => {
-  if (!LOGIN_MODE && TARGET <= 0) {
-    log(`Daily cap of ${DAILY_CAP} applications already reached (${dayState.count} today) — exiting.`);
-    return;
+  if (!LOGIN_MODE) {
+    const cool = cooldownActive();
+    if (cool) {
+      log(`Cooldown active — ${cool}. Not applying. Delete apply-cooldown-${SITE_ARG}.json to override.`);
+      return;
+    }
+    if (TARGET <= 0) {
+      log(`Daily/run cap reached (today=${dayState.count}/${DAILY_CAP}, perRun=${PER_RUN_CAP}) — exiting.`);
+      return;
+    }
   }
   const ctx = await chromium.launchPersistentContext(path.join(__dirname, site.profile), {
     channel: 'chrome',
-    headless: false, // bot checks block headless; headed + off-screen instead (same trick as naukri refresh)
+    headless: false, // bot checks block headless; headed so Apply clicks are trusted
     viewport: { width: 1280, height: 900 },
     args: [
       '--disable-blink-features=AutomationControlled',
-      '--disable-backgrounding-occluded-windows', // keep timers full-speed while off-screen
+      '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding',
-      '--disable-popup-blocking', // naukri script opens each job in a popup it controls
-      // Keep dry-run / login on-screen so you can watch; only live runs go off-screen.
-      ...(LIVE ? ['--window-position=-32000,-32000'] : []),
+      '--disable-popup-blocking',
     ],
   });
+
+  // Wellfound: Playwright re-fills the note (so React state is real), clicks Apply,
+  // and ONLY accepts CreateJobApplication — NOT JobApplicationModal (that was the false positive).
+  if (SITE_ARG === 'wellfound') {
+    const isCreateApply = (post, headers = {}) => {
+      const blob = `${post || ''}\n${headers['x-operation-name'] || ''}\n${headers['x-apollo-operation-name'] || ''}`;
+      // Must be the create mutation — never JobApplicationModal / JobApplicationSearch
+      if (/JobApplicationModal/i.test(blob)) return false;
+      return /"operationName"\s*:\s*"CreateJobApplication"|CreateJobApplication/i.test(blob) &&
+             !/JobApplicationModal/i.test(blob);
+    };
+
+    await ctx.exposeBinding('__aaPwSubmitApply', async ({ page }) => {
+      try {
+        const dialog = page.locator('[role="dialog"]').filter({ has: page.locator('textarea') }).last();
+        await dialog.waitFor({ state: 'visible', timeout: 10000 });
+
+        const note = await page.evaluate(() => window.__aaCoverLetter || '').catch(() => '');
+        const textareas = dialog.locator('textarea');
+        const taCount = await textareas.count();
+        // Fill EVERY textarea (cover letter + screening) — React needs Playwright input events
+        for (let i = 0; i < taCount; i++) {
+          const ta = textareas.nth(i);
+          const existing = ((await ta.inputValue().catch(() => '')) || '').trim();
+          if (existing.length > 40) continue;
+          const value = note || 'I am excited about this role and would welcome the chance to contribute.';
+          await ta.click({ delay: 20 });
+          await ta.fill('');
+          await ta.pressSequentially(value.slice(0, 1200), { delay: 2 });
+          await page.waitForTimeout(200);
+        }
+
+        // Fill empty visible text inputs
+        const inputs = dialog.locator('input[type="text"], input:not([type])');
+        const inputCount = await inputs.count();
+        for (let i = 0; i < inputCount; i++) {
+          const inp = inputs.nth(i);
+          if (!(await inp.isVisible().catch(() => false))) continue;
+          const v = ((await inp.inputValue().catch(() => '')) || '').trim();
+          if (v) continue;
+          const ph = ((await inp.getAttribute('placeholder')) || '').toLowerCase();
+          const val = /email/.test(ph) ? (CV.email || '')
+            : /phone|mobile/.test(ph) ? (CV.phone || '')
+            : /name/.test(ph) ? (CV.name || '')
+            : 'Yes';
+          if (!val) continue;
+          await inp.fill(val).catch(() => {});
+        }
+
+        // Check required-looking unchecked boxes (terms / authorize)
+        const boxes = dialog.locator('input[type="checkbox"]');
+        const boxCount = await boxes.count();
+        for (let i = 0; i < boxCount; i++) {
+          const cb = boxes.nth(i);
+          if (await cb.isChecked().catch(() => true)) continue;
+          await cb.check({ force: true }).catch(() => {});
+        }
+
+        await page.waitForTimeout(500);
+
+        // Prefer an enabled Apply/Send in the dialog footer
+        const candidates = dialog.locator('button');
+        const nBtn = await candidates.count();
+        const btnInfo = [];
+        let btn = null;
+        for (let i = 0; i < nBtn; i++) {
+          const b = candidates.nth(i);
+          const text = ((await b.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
+          const disabled = await b.isDisabled().catch(() => true);
+          const visible = await b.isVisible().catch(() => false);
+          if (visible) btnInfo.push(`${disabled ? 'DIS' : 'OK'}:${text.slice(0, 40)}`);
+          if (!visible || disabled) continue;
+          if (/^(apply|send|submit|send application)$/i.test(text)) btn = b;
+        }
+        if (!btn) {
+          await page.screenshot({ path: path.join(__dirname, 'blocked-step-wellfound.png') }).catch(() => {});
+          return { ok: false, reason: 'no-enabled-Apply', buttons: btnInfo.slice(-12) };
+        }
+
+        const seenOps = [];
+        const onReq = (req) => {
+          if (req.method() !== 'POST') return;
+          const post = req.postData() || '';
+          const m = post.match(/"operationName"\s*:\s*"([^"]+)"/);
+          if (m) seenOps.push(m[1]);
+        };
+        page.on('request', onReq);
+
+        const waitCreate = () => page
+          .waitForResponse((res) => {
+            if (res.request().method() !== 'POST') return false;
+            return isCreateApply(res.request().postData() || '', res.request().headers());
+          }, { timeout: 15000 })
+          .catch(() => null);
+
+        let responsePromise = waitCreate();
+        await btn.scrollIntoViewIfNeeded().catch(() => {});
+        await btn.click({ delay: 80 });
+        let res = await responsePromise;
+
+        // Retries: keyboard submit, form.requestSubmit, force click
+        if (!res) {
+          await textareas.first().click().catch(() => {});
+          responsePromise = waitCreate();
+          await page.keyboard.press('Meta+Enter').catch(() => {});
+          await page.keyboard.press('Control+Enter').catch(() => {});
+          res = await responsePromise;
+        }
+        if (!res) {
+          responsePromise = waitCreate();
+          await dialog.locator('form').evaluate((f) => { try { f.requestSubmit(); } catch (e) { /* ignore */ } }).catch(() => {});
+          res = await responsePromise;
+        }
+        if (!res) {
+          responsePromise = waitCreate();
+          await btn.click({ delay: 80, force: true }).catch(() => {});
+          res = await responsePromise;
+        }
+
+        page.off('request', onReq);
+
+        if (!res) {
+          await page.screenshot({ path: path.join(__dirname, 'blocked-step-wellfound.png') }).catch(() => {});
+          return {
+            ok: false,
+            reason: 'no-CreateJobApplication',
+            seenOps: seenOps.slice(-10),
+            buttons: btnInfo.slice(-12),
+          };
+        }
+
+        let body = '';
+        try { body = await res.text(); } catch (e) { body = ''; }
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch (e) { /* ignore */ }
+        const errs = parsed && parsed.errors;
+        if (!res.ok() || (Array.isArray(errs) && errs.length)) {
+          return {
+            ok: false,
+            reason: 'graphql-error',
+            status: res.status(),
+            body: (errs ? JSON.stringify(errs[0]) : body).slice(0, 240),
+          };
+        }
+
+        return { ok: true, reason: 'CreateJobApplication', status: res.status() };
+      } catch (e) {
+        return { ok: false, reason: String(e && e.message || e).slice(0, 160) };
+      }
+    });
+  }
+
   const mainPage = ctx.pages()[0] || (await ctx.newPage());
 
   if (LOGIN_MODE) {
@@ -170,13 +355,14 @@ function buildInjection() {
     return;
   }
 
-  log(`Starting. mode=${LIVE ? 'LIVE' : 'DRY RUN'} target=${TARGET} applications, max ${MAX_RUNTIME_MS / 60000} min`);
+  log(`Starting. mode=${LIVE ? 'LIVE' : 'DRY RUN'} target=${TARGET} (today ${dayState.count}/${DAILY_CAP}, ≤${PER_RUN_CAP}/run), delays ${(site.minDelayMs || 180000) / 60000}–${(site.maxDelayMs || 420000) / 60000} min, max ${MAX_RUNTIME_MS / 60000} min`);
   const injection = buildInjection();
   const deadline = Date.now() + MAX_RUNTIME_MS;
   let submitted = 0;
   let lastActivity = Date.now();
   let searchIdx = 0;
   let pendingJob = null; // details of the job currently being applied to, for the CSV
+  let stopReason = null;
 
   const isBusy = (p) => p.evaluate('!!window.__aaBusy').catch(() => false);
 
@@ -187,6 +373,11 @@ function buildInjection() {
       lastActivity = Date.now();
       const clean = text.replace(/%c\[auto-apply\]\s*\S*/, '').trim();
       log('  ' + clean.slice(0, 160));
+
+      if (RESTRICTED_RE.test(clean) || /account restricted|too many applications/i.test(clean)) {
+        stopReason = 'account-restricted';
+        setCooldown(48, 'Wellfound restriction signal in page script');
+      }
 
       // snapshot the wizard whenever it can't proceed, so the blocking field is visible
       if (/no Continue\/Submit button found|no Send button found/.test(clean)) {
@@ -234,6 +425,8 @@ function buildInjection() {
     });
     page.on('load', async () => {
       if (!site.injectOn(page.url())) return;
+      // Wellfound: only the main tab may run the script — extra tabs cause restart loops
+      if (SITE_ARG === 'wellfound' && page !== mainPage) return;
       lastActivity = Date.now();
       // daily reset of the console script's submit counter (persists in localStorage)
       if (site.storeKey) {
@@ -251,33 +444,85 @@ function buildInjection() {
     });
   }
 
-  ctx.pages().forEach(wire);
-  ctx.on('page', wire);
+  // Wellfound job links sometimes open target=_blank — close extras immediately (one tab only).
+  ctx.on('page', async (page) => {
+    if (SITE_ARG === 'wellfound') {
+      try {
+        await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+        if (page === mainPage || page.isClosed()) return;
+        const url = page.url();
+        log(`Closing extra tab (keep single window): ${url.slice(0, 90)}`);
+        await page.close().catch(() => {});
+        // If a job URL escaped into a new tab, open it in the main tab instead
+        if (/\/jobs\/\d/.test(url) && mainPage && !mainPage.isClosed()) {
+          await mainPage.evaluate((href) => {
+            try {
+              const u = new URL(href, location.origin);
+              if (window.next?.router?.push) window.next.router.push(u.pathname + u.search);
+              else location.assign(href);
+            } catch (e) { location.href = href; }
+          }, url).catch(() => mainPage.goto(url).catch(() => {}));
+        }
+      } catch (e) { /* ignore */ }
+      return;
+    }
+    wire(page);
+  });
+  wire(mainPage);
+  ctx.pages().filter((p) => p !== mainPage).forEach((p) => {
+    if (SITE_ARG === 'wellfound') p.close().catch(() => {});
+    else wire(p);
+  });
 
   await mainPage.goto(site.searches[0], { waitUntil: 'domcontentloaded', timeout: 60000 });
   // not logged in? every flow needs a session — bail with a clear message
   await mainPage.waitForTimeout(8000);
-  const bodyText = await mainPage.evaluate('document.body.innerText.slice(0, 3000)').catch(() => '');
+  const bodyText = await mainPage.evaluate('document.body.innerText.slice(0, 5000)').catch(() => '');
   if (/sign in|log in to continue|create an account|verify you are human/i.test(bodyText) && !/sign out/i.test(bodyText)) {
     log('WARNING: page looks logged-out or bot-checked. If runs keep finding 0 jobs, run: node auto-apply-runner.js ' + SITE_ARG + ' login');
+  }
+  if (RESTRICTED_RE.test(bodyText)) {
+    log('STOP: Wellfound shows an account/application restriction. Not applying.');
+    setCooldown(48, 'restriction banner on /jobs');
+    await mainPage.screenshot({ path: path.join(__dirname, 'blocked-step-wellfound.png') }).catch(() => {});
+    await ctx.close();
+    return;
   }
   await mainPage.evaluate(injection).catch(() => {});
 
   // Supervisor: re-inject the search tab when idle, close finished form tabs,
   // rotate searches on inactivity, stop on target/time.
-  while (submitted < TARGET && Date.now() < deadline) {
+  while (submitted < TARGET && Date.now() < deadline && !stopReason) {
     await new Promise((r) => setTimeout(r, 45000));
+
+    // Re-check page for restriction banners mid-run
+    const bite = await mainPage.evaluate('document.body.innerText.slice(0, 4000)').catch(() => '');
+    if (RESTRICTED_RE.test(bite)) {
+      stopReason = 'account-restricted';
+      setCooldown(48, 'restriction banner mid-run');
+      log('STOP: restriction detected mid-run.');
+      break;
+    }
 
     const pages = ctx.pages();
     let anyBusy = false;
     for (const p of pages) {
+      if (p === mainPage) {
+        if (await isBusy(p)) anyBusy = true;
+        continue;
+      }
+      // Wellfound: always keep a single tab
+      if (SITE_ARG === 'wellfound') {
+        await p.close().catch(() => {});
+        continue;
+      }
       if (await isBusy(p)) anyBusy = true;
       // finished smartapply/form tabs: close them so tabs don't pile up
-      if (p !== mainPage && /smartapply|\/apply/.test(p.url()) && !(await isBusy(p))) {
+      if (/smartapply|\/apply/.test(p.url()) && !(await isBusy(p))) {
         await p.close().catch(() => {});
       }
       // live mode: after submit the form tab returns to search — close that duplicate search tab
-      if (p !== mainPage && site.injectOn(p.url()) && !/smartapply|\/apply/.test(p.url()) && !(await isBusy(p))) {
+      if (site.injectOn(p.url()) && !/smartapply|\/apply/.test(p.url()) && !(await isBusy(p))) {
         await p.close().catch(() => {});
       }
     }
@@ -288,8 +533,13 @@ function buildInjection() {
         if (searchIdx >= site.searches.length) { log('All searches exhausted for today.'); break; }
         log(`Rotating to next search: ${site.searches[searchIdx]}`);
         await mainPage.goto(site.searches[searchIdx], { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      } else if (SITE_ARG !== 'wellfound') {
+        // Wellfound script loops itself; re-injecting here spawned parallel "Starting" runs
+        await mainPage.evaluate(injection).catch(() => {});
       } else {
-        await mainPage.evaluate(injection).catch(() => {}); // continue with next job on this page
+        // If the in-page loop died, revive once on the main tab only
+        const busy = await isBusy(mainPage);
+        if (!busy) await mainPage.evaluate(injection).catch(() => {});
       }
     }
   }
